@@ -1,0 +1,94 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: write
+
+concurrency: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt pytest pyinstaller==6.22.3 winrt-Windows.Media==4!10.0.28000.3231 winrt-Windows.Media.Playback==4!10.0.28000.3231
+      - run: python -m pytest -q
+      - name: Test the buttons against Windows media controls
+        run: python tests/windows_media.py
+
+      - name: Build the installer
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = python -c "from version import VERSION; print(VERSION)"
+          "VERSION=$version" >> $env:GITHUB_ENV
+          python make_icon.py
+          if ($LASTEXITCODE) { exit 1 }
+          pyinstaller --noconfirm --windowed --name FloatingLyrics --icon app.ico `
+            --hidden-import winrt.windows.foundation --hidden-import winrt.windows.foundation.collections `
+            --hidden-import winrt.windows.storage.streams --hidden-import winrt.windows.media.control floating_lyrics.py
+          if ($LASTEXITCODE) { exit 1 }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --version 6.7.1 -y --no-progress }
+          & $iscc "/DVersion=$version" installer.iss
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Install, update and uninstall
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = "dist\FloatingLyrics-Setup.exe"
+          $exe = "$env:LOCALAPPDATA\Programs\FloatingLyrics\FloatingLyrics.exe"
+          $run = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+          # A leftover copy of the version that came as a zip
+          $old = "$env:USERPROFILE\FloatingLyrics"
+          New-Item -ItemType Directory "$old\venv" | Out-Null
+          "old" > "$old\floating_lyrics.pyw"; "old" > "$old\core.py"
+          Set-ItemProperty $run FloatingLyrics "old"
+          function Check($ok, $what) { if (-not $ok) { throw "Failed: $what" }; "ok: $what" }
+
+          Start-Process $setup "/VERYSILENT /SUPPRESSMSGBOXES /NOLAUNCH=1" -Wait
+          Check (Test-Path $exe) "installed"
+          Check (-not (Test-Path $old)) "old version removed"
+          Check ((Get-ItemProperty $run).FloatingLyrics -eq "`"$exe`"") "starts with Windows"
+          Start-Process $exe "--selftest $env:RUNNER_TEMP\report.txt" -Wait
+          $report = Get-Content "$env:RUNNER_TEMP\report.txt"
+          Check ($report -eq "$env:VERSION ok") "installed app runs: $report"
+
+          # Update over a running copy, exactly as the app does it
+          $before = Start-Process $exe -PassThru
+          Start-Sleep 5
+          Check (-not $before.HasExited) "stays open"
+          Start-Process $setup "/SILENT /SUPPRESSMSGBOXES /NORESTART"
+          $end = (Get-Date).AddSeconds(120)
+          do { Start-Sleep 2; $now = Get-Process FloatingLyrics -ErrorAction SilentlyContinue | Where-Object Id -ne $before.Id }
+          until ($now -or (Get-Date) -gt $end)
+          Check ($before.HasExited -and $now) "updated and reopened"
+          Start-Sleep 5
+
+          Start-Process "$env:LOCALAPPDATA\Programs\FloatingLyrics\unins000.exe" "/VERYSILENT /SUPPRESSMSGBOXES" -Wait
+          Start-Sleep 5
+          Check (-not (Test-Path $exe)) "uninstalled"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FloatingLyrics-Setup
+          path: dist/FloatingLyrics-Setup.exe
+
+      - name: Publish if this version is new
+        if: github.event_name == 'push'
+        run: |
+          gh release view "v$env:VERSION" *> $null
+          if ($LASTEXITCODE -eq 0) { "v$env:VERSION is already published"; exit 0 }
+          gh release create "v$env:VERSION" dist/FloatingLyrics-Setup.exe --target $env:GITHUB_SHA --title "Floating Lyrics $env:VERSION" --generate-notes
