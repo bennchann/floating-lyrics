@@ -53,7 +53,7 @@ def wait(what, ready):
         assert time.monotonic() < end, f"{what}: {songs[-1:]} {can[-1:]} {pressed}"
         app.processEvents()
         time.sleep(0.05)
-    print("ok:", what)
+    print("ok:", what, flush=True)  # the script ends without a normal exit
 
 
 wait("song is read", lambda: songs and songs[-1][0] and songs[-1][0].title == "Test song")
