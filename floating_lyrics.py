@@ -211,7 +211,7 @@ def autostart(enable=None):
         return False
     import winreg
     access = winreg.KEY_READ | winreg.KEY_WRITE
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, access) as key:
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, access) as key:
         if enable is None:
             try:
                 winreg.QueryValueEx(key, "FloatingLyrics")

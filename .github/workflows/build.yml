@@ -6,29 +6,38 @@ on:
   pull_request:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency: ${{ github.workflow }}-${{ github.ref }}
 
+defaults:
+  run:
+    shell: pwsh
+
 jobs:
-  windows:
+  test:
     runs-on: windows-latest
-    timeout-minutes: 30
-    env:
-      GH_TOKEN: ${{ github.token }}
-    defaults:
-      run:
-        shell: pwsh
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      - run: pip install -r requirements.txt pytest pyinstaller==6.22.3 winrt-Windows.Media==4!10.0.28000.3231 winrt-Windows.Media.Playback==4!10.0.28000.3231
+      - run: pip install -r requirements.txt pytest winrt-Windows.Media==4!10.0.28000.3231 winrt-Windows.Media.Playback==4!10.0.28000.3231
       - run: python -m pytest -q
       - name: Test the buttons against Windows media controls
+        if: ${{ !cancelled() }}
         run: python tests/windows_media.py
 
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt pyinstaller==6.22.3
       - name: Build the installer
         run: |
           $ErrorActionPreference = "Stop"
@@ -51,6 +60,7 @@ jobs:
           $setup = "dist\FloatingLyrics-Setup.exe"
           $exe = "$env:LOCALAPPDATA\Programs\FloatingLyrics\FloatingLyrics.exe"
           $run = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+          if (-not (Test-Path $run)) { New-Item $run -Force | Out-Null }
           # A leftover copy of the version that came as a zip
           $old = "$env:USERPROFILE\FloatingLyrics"
           New-Item -ItemType Directory "$old\venv" | Out-Null
@@ -86,9 +96,24 @@ jobs:
           name: FloatingLyrics-Setup
           path: dist/FloatingLyrics-Setup.exe
 
+  publish:
+    needs: [test, installer]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: FloatingLyrics-Setup
       - name: Publish if this version is new
-        if: github.event_name == 'push'
         run: |
-          gh release view "v$env:VERSION" *> $null
-          if ($LASTEXITCODE -eq 0) { "v$env:VERSION is already published"; exit 0 }
-          gh release create "v$env:VERSION" dist/FloatingLyrics-Setup.exe --target $env:GITHUB_SHA --title "Floating Lyrics $env:VERSION" --generate-notes
+          version=$(python3 -c "from version import VERSION; print(VERSION)")
+          if gh release view "v$version" >/dev/null 2>&1; then echo "v$version is already published"; exit 0; fi
+          gh release create "v$version" FloatingLyrics-Setup.exe --target "$GITHUB_SHA" --title "Floating Lyrics $version" --generate-notes
