@@ -265,6 +265,7 @@ class App(QObject):
         self.watcher.controls.connect(lambda can: self.bar.set_state(self.clock.playing, can))
         self.watcher.refused.connect(lambda _: self.say("Spotify didn't respond to that", 2))
         self.bar.command.connect(self.watcher.send)
+        self.bar.shift.connect(self.shift)
         self.updater.checked.connect(self.on_checked)
         self.updater.downloaded.connect(self.on_downloaded)
         self.tray.messageClicked.connect(self.install_update)
@@ -306,7 +307,7 @@ class App(QObject):
 
         self.lock = check("Lock (clicks pass through)", self.s["locked"], self._set("locked"))
         check("Show next line", self.s["next"], self._set("next"))
-        check("Playback buttons when pointing at the lyrics", self.s["buttons"],
+        check("Show buttons when pointing at the lyrics", self.s["buttons"],
               self._set("buttons"))
         self.panel = check("Keep background when locked", self.s["panel"], self._set("panel"))
         m.addSeparator()
@@ -376,12 +377,12 @@ class App(QObject):
         if not self.track:
             return
         offsets = self.s["offsets"]
-        value = 0 if by is None else offsets.get(self.track.key, 0) + by
+        value = 0 if by is None else round(offsets.get(self.track.key, 0) + by, 1)
         if value:
             offsets[self.track.key] = value
         else:
             offsets.pop(self.track.key, None)
-        save(self.s)
+        self.save_soon.start()  # holding a button changes this many times a second
         self.tray.setToolTip(f"{APP}: timing {value:+.1f} s" if value else APP)
 
     def recentre(self):
@@ -466,6 +467,8 @@ class App(QObject):
 
     def tick(self):
         now = time.monotonic()
+        if self.track:
+            self.bar.set_timing(self.s["offsets"].get(self.track.key, 0), bool(self.lines))
         self.bar.follow(self.overlay.geometry(), self.s["buttons"] and self.track is not None)
         if self.retry_at and now >= self.retry_at and self.track:
             self.retry_at = None

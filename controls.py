@@ -1,12 +1,15 @@
-"""Playback buttons that appear under the lyrics when the mouse is over them."""
+"""Playback and timing buttons that appear under the lyrics when the mouse is over them."""
 import time
 
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QCursor, QPainter, QPolygonF
+from PySide6.QtGui import QColor, QCursor, QFont, QPainter, QPolygonF
 from PySide6.QtWidgets import QAbstractButton, QApplication, QHBoxLayout, QWidget
 
 LABELS = {"previous": "Previous", "play": "Play", "pause": "Pause",
-          "stop": "Stop (back to the start)", "next": "Next"}
+          "stop": "Stop (back to the start)", "next": "Next",
+          "later": "Lyrics are early: show them later (hold to keep going)",
+          "sooner": "Lyrics are late: show them sooner (hold to keep going)"}
+STEP = 0.1  # seconds per press of a timing button
 LINGER = 0.6  # seconds the buttons stay after the mouse leaves
 
 
@@ -44,14 +47,51 @@ class Button(QAbstractButton):
             p.drawRect(QRectF(2, -7.5, 4, 15))
         elif self.shape == "stop":
             p.drawRect(QRectF(-6.5, -6.5, 13, 13))
+        elif self.shape in ("later", "sooner"):
+            p.drawRect(QRectF(-6, -1.25, 12, 2.5))  # minus
+            if self.shape == "sooner":
+                p.drawRect(QRectF(-1.25, -6, 2.5, 12))  # and plus
         else:
             p.drawPolygon(QPolygonF([QPointF(-7, -7), QPointF(4, 0), QPointF(-7, 7)]))
             p.drawRect(QRectF(4.5, -7, 2.5, 14))
 
 
+class TimingValue(QAbstractButton):
+    """The current song's timing change. Clicking it goes back to zero."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAttribute(Qt.WA_Hover)
+        self.setToolTip("Lyrics timing for this song. Click to reset")
+        font = QFont("Segoe UI")
+        font.setPixelSize(13)
+        self.setFont(font)
+        self.set_value(0)
+
+    def set_value(self, seconds):
+        self.setText(f"{seconds:+.1f} s" if seconds else "0.0 s")
+        self.setAccessibleName(f"Lyrics timing {self.text()}")
+        self.update()
+
+    def sizeHint(self):
+        return QSize(56, 34)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if self.isEnabled() and self.underMouse():
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 255, 255, 60 if self.isDown() else 30))
+            p.drawRoundedRect(self.rect(), 5, 5)
+        p.setPen(QColor(244, 244, 241, 255 if self.isEnabled() else 80))
+        p.drawText(self.rect(), Qt.AlignCenter, self.text())
+
+
 class ControlBar(QWidget):
     """A window of its own, so it can be clicked while the lyrics let clicks through."""
     command = Signal(str)
+    shift = Signal(object)  # seconds to move the lyrics by, or None to reset
 
     def __init__(self):
         super().__init__()
@@ -68,6 +108,19 @@ class ControlBar(QWidget):
             b = self.buttons[name] = Button(name, self)
             b.clicked.connect(lambda _=False, b=b: self.command.emit(b.shape))
             row.addWidget(b)
+        row.addSpacing(17)  # holds the dividing line
+        self.timing = {}
+        for name, by in (("later", -STEP), ("sooner", STEP)):
+            b = self.timing[name] = Button(name, self)
+            b.setAutoRepeat(True)
+            b.setAutoRepeatDelay(400)
+            b.setAutoRepeatInterval(100)
+            b.clicked.connect(lambda _=False, by=by: self.shift.emit(by))
+        self.value = TimingValue(self)
+        self.value.clicked.connect(lambda: self.shift.emit(None))
+        for widget in (self.timing["later"], self.value, self.timing["sooner"]):
+            row.addWidget(widget)
+        self.set_timing(0, False)
         self.adjustSize()
         self._seen = 0.0
 
@@ -77,6 +130,16 @@ class ControlBar(QWidget):
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(16, 17, 18, 235))
         p.drawRoundedRect(self.rect(), 6, 6)
+        p.setBrush(QColor(255, 255, 255, 50))
+        middle = (self.buttons["next"].geometry().right() + self.timing["later"].x()) / 2
+        p.drawRect(QRectF(middle, 11, 1, self.height() - 22))
+
+    def set_timing(self, seconds, usable):
+        """usable: whether this song has synced lyrics to move."""
+        if self.value.text() != (f"{seconds:+.1f} s" if seconds else "0.0 s"):
+            self.value.set_value(seconds)
+        for widget in (*self.timing.values(), self.value):
+            widget.setEnabled(usable)
 
     def set_state(self, playing, can):
         """can: the names of the actions Spotify accepts at the moment."""
