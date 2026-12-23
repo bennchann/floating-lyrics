@@ -5,6 +5,7 @@ Synced lyrics for the Spotify desktop app, floating on top of your Windows deskt
 **[Download the installer](https://github.com/bennchann/floating-lyrics/releases/latest/download/FloatingLyrics-Setup.exe)** (Windows 10 or 11, 64-bit). It isn't signed, so Windows may show "Windows protected your PC". Click **More info**, then **Run anyway**.
 
 - Point at the lyrics for previous, play/pause, stop and next buttons.
+- Lyrics early or late? The − and + buttons beside them move the timing by 0.1 seconds. Hold to keep going, and click the number to reset. It is saved for each song.
 - Left-click the tray icon to lock the lyrics, so clicks pass through them. The buttons still work.
 - Right-click the tray icon for text size, transparency, timing and other settings.
 - The app checks for new versions and installs them when you click the notification.

@@ -127,6 +127,50 @@ def test_app_wiring(ui):
     ui.tick()
 
 
+# ----- timing -----
+
+def test_timing_buttons(ui):
+    song = Track("Song", "Artist")
+    ui.on_update(song, True, 1.0, 0.0, 1)
+    ui.tick()
+    assert not ui.bar.timing["sooner"].isEnabled()  # no lyrics to move yet
+    ui.on_lyrics(song.key, {"kind": "synced", "lrc": "[00:01.00]one\n[00:01.30]two"})
+    ui.tick()
+    assert ui.overlay.current == "one"
+    for _ in range(3):
+        ui.bar.timing["sooner"].click()
+    ui.tick()
+    assert ui.s["offsets"] == {song.key: 0.3}
+    assert ui.bar.value.text() == "+0.3 s" and ui.overlay.current == "two"
+    ui.bar.timing["later"].click()
+    assert ui.s["offsets"] == {song.key: 0.2}
+    ui.bar.value.click()
+    ui.tick()
+    assert ui.s["offsets"] == {} and ui.bar.value.text() == "0.0 s"
+
+
+def test_holding_a_timing_button_repeats(qt):
+    bar, moved = ControlBar(), []
+    bar.shift.connect(moved.append)
+    bar.set_timing(0, True)
+    bar.show()
+    QTest.mousePress(bar.timing["later"], Qt.LeftButton)
+    QTest.qWait(750)
+    QTest.mouseRelease(bar.timing["later"], Qt.LeftButton)
+    assert len(moved) >= 3 and set(moved) == {-0.1}
+
+
+def test_timing_is_per_song(ui):
+    first, second = Track("One", "Artist"), Track("Two", "Artist")
+    ui.on_update(first, True, 1.0, 0.0, 1)
+    ui.shift(0.1)
+    ui.tick()
+    assert ui.bar.value.text() == "+0.1 s"
+    ui.on_update(second, True, 0.0, 0.0, 2)
+    ui.tick()
+    assert ui.bar.value.text() == "0.0 s"
+
+
 # ----- updates -----
 
 def release(tag="v9.0.0", **changes):
