@@ -1,5 +1,4 @@
 """Floating Lyrics: synced lyrics for Spotify, always on top of the desktop."""
-import json
 import os
 import sys
 import threading
@@ -9,11 +8,12 @@ from pathlib import Path
 from PySide6.QtCore import QLockFile, QObject, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (QAction, QColor, QFont, QFontMetricsF, QIcon,
                            QPainter, QPainterPath, QPen, QPixmap, QTextLayout, QTextOption)
-from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QMenu, QSlider,
-                               QSystemTrayIcon, QVBoxLayout, QWidget, QWidgetAction)
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
 from controls import ControlBar
 from core import Clock, cached_lookup, line_at, parse_lrc
+from settings import DEFAULTS, KEEP, load, save
+from settings_window import SettingsWindow
 from spotify import SpotifyWatcher
 from updater import Updater, run_installer
 from version import VERSION
@@ -21,12 +21,9 @@ from version import VERSION
 APP = "Floating Lyrics"
 DATA = Path(os.environ.get("APPDATA", Path.home() / ".config")) / "FloatingLyrics"
 SETTINGS = DATA / "settings.json"
-SIZE_MIN, SIZE_MAX = 14, 90  # pixels
-OLD_SIZES = {"Small": 22, "Medium": 30, "Large": 40, "Extra large": 54}  # version 1
+SHOW = "show"  # a file that a second start leaves for the running copy
 FONTS = ["Segoe UI", "Microsoft JhengHei UI", "Microsoft YaHei UI", "Yu Gothic UI",
          "Malgun Gothic", "Noto Sans CJK TC"]
-DEFAULTS = {"size": 30, "transparency": 20, "locked": False, "panel": False, "next": True,
-            "buttons": True, "pos": None, "offsets": {}}
 UPDATE_EVERY = 12 * 3600 * 1000  # ms
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -51,6 +48,7 @@ class Overlay(QWidget):
         self.s = settings
         self.current = self.following = ""
         self.dim = False
+        self.open = True
         self._drag = None
         self.setWindowTitle(APP)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -73,7 +71,7 @@ class Overlay(QWidget):
             area = QApplication.primaryScreen().availableGeometry()
             self.move(area.center().x() - self.width() // 2, area.bottom() - self.height() - 40)
         self.set_anchor()
-        self.show()
+        self.setVisible(self.open)
 
     def set_anchor(self):
         """Resizing grows from the bottom centre, so the text stays where it was put."""
@@ -83,7 +81,7 @@ class Overlay(QWidget):
     def fit_window(self):
         px = self.s["size"]
         screen = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
-        self.resize(min(px * 30, screen.availableGeometry().width() - 40), round(px * 4.9))
+        self.resize(min(round(px * 0.3 * self.s["width"]), screen.availableGeometry().width() - 40), round(px * 4.9))
 
     def resize_text(self):
         self.fit_window()
@@ -104,7 +102,8 @@ class Overlay(QWidget):
 
     def _font(self, px, weight):
         f = QFont()
-        f.setFamilies(FONTS)
+        f.setFamilies([self.s["font"], *FONTS] if self.s["font"] else FONTS)
+        f.setItalic(self.s["italic"])
         f.setPixelSize(max(9, round(px)))
         f.setWeight(weight)
         return f
@@ -131,6 +130,11 @@ class Overlay(QWidget):
                 return font, rows[:max_rows]
             px *= 0.93
 
+    def _colour(self, name, alpha):
+        colour = QColor(self.s[name])
+        colour.setAlpha(alpha)
+        return colour
+
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
@@ -139,17 +143,21 @@ class Overlay(QWidget):
             alpha = round(255 * (100 - self.s["transparency"]) / 100)
             if not self.s["locked"]:
                 alpha = max(alpha, 3)  # fully clear pixels could not be clicked or dragged
-            p.setBrush(QColor(16, 17, 18, alpha))
-            p.drawRoundedRect(self.rect(), 6, 6)
+            p.setBrush(self._colour("bg_color", alpha))
+            p.drawRoundedRect(self.rect(), self.s["corners"], self.s["corners"])
         px = self.s["size"]
-        width = self.width() - px * 1.4
+        strong, normal = ((QFont.DemiBold, QFont.Medium) if self.s["bold"]
+                          else (QFont.Normal, QFont.Normal))
+        margin = px * 0.7
+        width = self.width() - margin * 2
         blocks = []
         if self.current:
-            blocks.append((*self._fit(self.current, px, QFont.DemiBold, width, 2),
-                           QColor(255, 255, 255, 150 if self.dim else 255)))
+            blocks.append((*self._fit(self.current, px, strong, width, 2),
+                           self._colour("color", 150 if self.dim else 255)))
         if self.following and self.s["next"]:
-            blocks.append((*self._fit(self.following, px * 0.62, QFont.Medium, width, 1),
-                           QColor(214, 214, 210, 110 if self.dim else 215)))
+            blocks.append((*self._fit(self.following, px * self.s["next_size"] / 100,
+                                      normal, width, 1),
+                           self._colour("next_color", 110 if self.dim else 215)))
         gap = px * 0.22
         total = sum(QFontMetricsF(f).height() * len(r) for f, r, _ in blocks)
         y = (self.height() - total - gap * max(0, len(blocks) - 1)) / 2
@@ -157,13 +165,15 @@ class Overlay(QWidget):
             m = QFontMetricsF(font)
             for row in rows:
                 path = QPainterPath()
-                x = (self.width() - m.horizontalAdvance(row)) / 2
+                spare = width - m.horizontalAdvance(row)
+                x = margin + spare * {"left": 0, "center": 0.5, "right": 1}[self.s["align"]]
                 path.addText(QPointF(x, y + m.ascent()), font, row)
                 path.setFillRule(Qt.WindingFill)
-                # Dark outline keeps the words readable on any background.
-                outline = QColor(0, 0, 0, round(colour.alpha() * 0.8))
-                p.strokePath(path, QPen(outline, max(2.5, font.pixelSize() * 0.13),
-                                        Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                if self.s["outline"]:  # keeps the words readable on any background
+                    outline = self._colour("outline_color", round(colour.alpha() * 0.8))
+                    thick = max(1.0, font.pixelSize() * self.s["outline"] / 100)
+                    p.strokePath(path, QPen(outline, thick, Qt.SolidLine,
+                                            Qt.RoundCap, Qt.RoundJoin))
                 p.fillPath(path, colour)
                 y += m.height()
             y += gap
@@ -181,28 +191,7 @@ class Overlay(QWidget):
             self._drag = None
             self.s["pos"] = [self.x(), self.y()]
             self.set_anchor()
-            save(self.s)
-
-
-def save(settings):
-    try:
-        DATA.mkdir(parents=True, exist_ok=True)
-        SETTINGS.write_text(json.dumps(settings, ensure_ascii=False, indent=1), "utf-8")
-    except OSError:
-        pass
-
-
-def load():
-    try:
-        s = {**DEFAULTS, **json.loads(SETTINGS.read_text("utf-8"))}
-    except (OSError, ValueError):
-        s = dict(DEFAULTS, offsets={})
-    s["size"] = OLD_SIZES.get(s["size"], s["size"])
-    for name, low, high in (("size", SIZE_MIN, SIZE_MAX), ("transparency", 0, 100)):
-        if not isinstance(s[name], int):
-            s[name] = DEFAULTS[name]
-        s[name] = min(high, max(low, s[name]))
-    return s
+            save(self.s, SETTINGS)
 
 
 def autostart(enable=None):
@@ -236,7 +225,7 @@ def autostart(enable=None):
 class App(QObject):
     def __init__(self):
         super().__init__()
-        self.s = load()
+        self.s = load(SETTINGS)
         self.clock = Clock()
         self.track = None
         self.lines = []
@@ -247,16 +236,17 @@ class App(QObject):
         self.bar = ControlBar()
         self.updater = Updater()
         self.new_version = None
+        self.window = None  # the settings window, made when first opened
+        self.click_updates = False
         self.asked = False  # whether the person started this update check
         self.save_soon = QTimer(self, interval=400, singleShot=True)
-        self.save_soon.timeout.connect(lambda: save(self.s))
+        self.save_soon.timeout.connect(lambda: save(self.s, SETTINGS))
         self.menu = self._menu()
         self.overlay.customContextMenuRequested.connect(self.open_menu)
         self.tray = QSystemTrayIcon(icon(), self)
         self.tray.setToolTip(APP)
         self.tray.setContextMenu(self.menu)
-        self.tray.activated.connect(
-            lambda why: self.lock.toggle() if why == QSystemTrayIcon.Trigger else None)
+        self.tray.activated.connect(self.tray_clicked)
         self.tray.show()
         self.finder = Finder()
         self.finder.found.connect(self.on_lyrics)
@@ -266,9 +256,14 @@ class App(QObject):
         self.watcher.refused.connect(lambda _: self.say("Spotify didn't respond to that", 2))
         self.bar.command.connect(self.watcher.send)
         self.bar.shift.connect(self.shift)
+        self.bar.settings.connect(self.open_settings)
+        self.bar.closed.connect(self.close_lyrics)
+        self.second_start = QTimer(self, interval=500)
+        self.second_start.timeout.connect(self.answer_second_start)
+        self.second_start.start()
         self.updater.checked.connect(self.on_checked)
         self.updater.downloaded.connect(self.on_downloaded)
-        self.tray.messageClicked.connect(self.install_update)
+        self.tray.messageClicked.connect(self.notification_clicked)
         self.watcher.failed.connect(
             lambda why: self.say(f"Can't read Windows media controls. {why}", 1e9))
         self.timer = QTimer(self, interval=50)
@@ -292,27 +287,15 @@ class App(QObject):
             "QMenu{background:#1b1c1e;color:#e9e9e6;border:1px solid #34363a;padding:4px}"
             "QMenu::item{padding:6px 28px}QMenu::item:selected{background:#303236}"
             "QMenu::item:disabled{color:#85878a}"
-            "QMenu::separator{height:1px;background:#34363a;margin:4px 8px}"
-            "QWidget{background:#1b1c1e}QLabel{color:#e9e9e6}"
-            "QSlider::groove:horizontal{height:4px;background:#3d4045;border-radius:2px}"
-            "QSlider::sub-page:horizontal{background:#b9bab6;border-radius:2px}"
-            "QSlider::handle:horizontal{width:14px;height:14px;margin:-5px 0;"
-            "background:#f4f4f1;border-radius:7px}")
+            "QMenu::separator{height:1px;background:#34363a;margin:4px 8px}")
 
-        def check(text, on, fn, menu=m):
-            a = QAction(text, menu, checkable=True, checked=on)
-            a.toggled.connect(fn)
-            menu.addAction(a)
-            return a
-
-        self.lock = check("Lock (clicks pass through)", self.s["locked"], self._set("locked"))
-        check("Show next line", self.s["next"], self._set("next"))
-        check("Show buttons when pointing at the lyrics", self.s["buttons"],
-              self._set("buttons"))
-        self.panel = check("Keep background when locked", self.s["panel"], self._set("panel"))
-        m.addSeparator()
-        self.size = self._slider(m, "Text size", "size", SIZE_MIN, SIZE_MAX, " px")
-        self.clear = self._slider(m, "Background transparency", "transparency", 0, 100, "%")
+        self.toggle = m.addAction("Close lyrics window", lambda: (
+            self.close_lyrics() if self.overlay.open else self.set_open(True)))
+        self.lock = QAction("Lock (clicks pass through)", m, checkable=True,
+                            checked=self.s["locked"])
+        self.lock.toggled.connect(lambda on: self.change("locked", on))
+        m.addAction(self.lock)
+        m.addAction("Settings...", self.open_settings)
         m.addSeparator()
         self.timing = m.addMenu("Timing for this song")
         self.timing.addAction("Lyrics are late: show 0.5 s sooner", lambda: self.shift(0.5))
@@ -320,7 +303,6 @@ class App(QObject):
         self.timing.addAction("Reset", lambda: self.shift(None))
         m.addAction("Move back to bottom centre", self.recentre)
         m.addSeparator()
-        check("Start with Windows", autostart(), autostart)
         self.update_item = m.addAction("Check for updates", self.update_clicked)
         self.update_item.setVisible(getattr(sys, "frozen", False))  # installed app only
         about = m.addAction(f"Version {VERSION}")
@@ -328,50 +310,91 @@ class App(QObject):
         m.addAction("Quit", QApplication.quit)
         return m
 
-    def _slider(self, menu, text, name, low, high, unit):
-        """A slider inside the menu. The lyrics change live while it is dragged."""
-        row = QWidget()
-        box = QVBoxLayout(row)
-        box.setContentsMargins(28, 6, 28, 8)
-        head = QHBoxLayout()
-        value = QLabel(f"{self.s[name]}{unit}")
-        head.addWidget(QLabel(text))
-        head.addStretch()
-        head.addWidget(value)
-        box.addLayout(head)
-        slider = QSlider(Qt.Horizontal, minimum=low, maximum=high, value=self.s[name])
-        slider.setMinimumWidth(230)
-        slider.setAccessibleName(text)
-        box.addWidget(slider)
-
-        def change(v):
-            self.s[name] = v
-            value.setText(f"{v}{unit}")
-            if name == "size":
-                self.overlay.resize_text()
-            elif self.s["locked"] and not self.s["panel"]:
-                self.panel.setChecked(True)  # otherwise the slider would seem to do nothing
-            self.overlay.update()
-            self.save_soon.start()
-
-        slider.valueChanged.connect(change)
-        action = QWidgetAction(menu)
-        action.setDefaultWidget(row)
-        menu.addAction(action)
-        return slider
-
     def open_menu(self, point):
         self.menu.popup(self.overlay.mapToGlobal(point))
         self.menu.activateWindow()  # so that clicking elsewhere closes it
 
-    def _set(self, name):
-        def change(value):
-            self.s[name] = value
-            save(self.s)
-            if name == "locked":
-                self.overlay.apply()
-            self.overlay.update()
-        return change
+    def change(self, name, value):
+        """The one place where a setting changes, from the menu or the settings window."""
+        if self.s[name] == value:
+            return
+        self.s[name] = value
+        if name in ("bg_color", "transparency", "corners") and self.s["locked"]:
+            self.s["panel"] = True  # otherwise the change could not be seen
+        self.show_settings(resized=name in ("size", "width"), relocked=name == "locked")
+
+    def show_settings(self, resized=True, relocked=True):
+        if resized:
+            self.overlay.resize_text()
+        if relocked:
+            self.overlay.apply()
+        self.overlay.update()
+        self.lock.setChecked(self.s["locked"])
+        if self.window:
+            self.window.refresh()
+        self.save_soon.start()
+
+    def reset_look(self):
+        self.s.update({k: v for k, v in DEFAULTS.items() if k not in KEEP})
+        self.show_settings(relocked=False)
+
+    def open_settings(self):
+        if not self.window:
+            self.window = SettingsWindow(self.s, autostart(), FONTS[0])
+            self.window.changed.connect(self.change)
+            self.window.reset.connect(self.reset_look)
+            self.window.recentre.connect(self.recentre)
+            self.window.autostart.connect(autostart)
+            self.window.setAttribute(Qt.WA_QuitOnClose, False)
+        self.set_open(True)  # so that changes can be seen
+        self.window.refresh()
+        self.window.show()
+        self.window.raise_()
+        self.window.activateWindow()
+
+    # ----- closing to the tray -----
+
+    def set_open(self, is_open):
+        self.overlay.open = is_open
+        self.overlay.setVisible(is_open)
+        self.toggle.setText("Close lyrics window" if is_open else "Open lyrics window")
+        if not is_open:
+            self.bar.hide()
+
+    def close_lyrics(self):
+        self.set_open(False)
+        if not self.s["told"]:
+            self.s["told"] = True
+            self.save_soon.start()
+            self.notify("Floating Lyrics is still running",
+                        "Click its icon next to the clock to open the lyrics again.")
+
+    def tray_clicked(self, why):
+        if why != QSystemTrayIcon.Trigger:
+            return
+        if self.overlay.open:
+            self.lock.toggle()
+        else:
+            self.set_open(True)
+
+    def notify(self, title, text, updates=False):
+        """updates: whether clicking the notification installs the new version."""
+        self.click_updates = updates
+        self.tray.showMessage(title, text)
+
+    def notification_clicked(self):
+        if self.click_updates:
+            self.install_update()
+        elif not self.overlay.open:
+            self.set_open(True)
+
+    def answer_second_start(self):
+        """Starting the app again, such as from the Start menu, opens the window."""
+        try:
+            (DATA / SHOW).unlink()
+        except OSError:
+            return
+        self.set_open(True)
 
     def shift(self, by):
         if not self.track:
@@ -387,7 +410,7 @@ class App(QObject):
 
     def recentre(self):
         self.s["pos"] = None
-        save(self.s)
+        save(self.s, SETTINGS)
         self.overlay.apply()
 
     # ----- updates -----
@@ -406,10 +429,10 @@ class App(QObject):
             self.new_version = update
             self.update_item.setText(f"Update to version {update['version']}")
             if asked or not known:
-                self.tray.showMessage(f"{APP} {update['version']} is ready",
-                                      "Click here to update. The app will restart.")
+                self.notify(f"{APP} {update['version']} is ready",
+                            "Click here to update. The app will restart.", updates=True)
         elif asked:
-            self.say("Couldn't check for updates" if error else "You have the latest version", 4)
+            self.tell("Couldn't check for updates" if error else "You have the latest version")
 
     def install_update(self):
         if self.new_version and self.update_item.isEnabled():
@@ -425,11 +448,18 @@ class App(QObject):
         except OSError:
             self.update_item.setEnabled(True)
             self.update_item.setText(f"Update to version {self.new_version['version']}")
-            self.say("The update didn't download. Please try again.", 6)
+            self.tell("The update didn't download. Please try again.")
             return
         QApplication.quit()  # the installer replaces the files and reopens the app
 
     # ----- playback -----
+
+    def tell(self, text):
+        """An answer to something the person did, wherever they can see it."""
+        if self.overlay.open:
+            self.say(text, 5)
+        else:
+            self.notify(APP, text)
 
     def say(self, text, seconds=5.0):
         self.notice, self.notice_until = text, time.monotonic() + seconds
@@ -439,6 +469,8 @@ class App(QObject):
             if self.track is not None:
                 self.track, self.lines, self.retry_at = None, [], None
                 self.say("Waiting for Spotify", 1e9)
+                self.bar.set_state(False, set())
+                self.bar.set_timing(0, False)
             return
         self.clock.update(track.key, playing, pos, age, stamp)
         if self.track is None or track.key != self.track.key:
@@ -465,11 +497,18 @@ class App(QObject):
         else:
             self.say("No synced lyrics for this song")
 
+    def show_sample(self):
+        """With no lyrics on screen, the settings window needs something to act on."""
+        if self.window and self.window.isVisible():
+            self.overlay.set_text("This is how the lyrics look", "And this is the next line")
+
     def tick(self):
         now = time.monotonic()
         if self.track:
             self.bar.set_timing(self.s["offsets"].get(self.track.key, 0), bool(self.lines))
-        self.bar.follow(self.overlay.geometry(), self.s["buttons"] and self.track is not None)
+        # With no song, a locked window is invisible, so it should not grow buttons.
+        self.bar.follow(self.overlay.geometry(), self.overlay.open and self.s["buttons"]
+                        and (self.track is not None or not self.s["locked"]))
         if self.retry_at and now >= self.retry_at and self.track:
             self.retry_at = None
             self.finder.find(self.track)
@@ -477,9 +516,11 @@ class App(QObject):
             # "Waiting" stays out of the way once the window is locked.
             idle = self.track is None and self.s["locked"] and self.notice.startswith("Waiting")
             self.overlay.set_text("" if idle else self.notice, dim=True)
+            self.show_sample()
             return
         if not self.lines:
             self.overlay.set_text("")
+            self.show_sample()
             return
         pos = self.clock.position() + self.s["offsets"].get(self.track.key, 0)
         i = line_at(self.lines, pos)
@@ -517,6 +558,7 @@ def selftest(report):
     ui.watcher.failed.connect(problems.append)
     ui.watcher.start()
     ui.timer.start()
+    ui.open_settings()
     QTimer.singleShot(4000, QApplication.quit)
     QApplication.exec()
     Path(report).write_text(f"{VERSION} " + ("; ".join(problems) or "ok"), "utf-8")
@@ -534,11 +576,13 @@ def main():
     guard = QLockFile(str(DATA / "running.lock"))
     guard.setStaleLockTime(0)
     if not guard.tryLock(200):
-        return 0  # already running
+        (DATA / SHOW).touch()
+        return 0  # already running, and now asked to open its window
+    (DATA / SHOW).unlink(missing_ok=True)
     ui = App()
     ui.start()
     code = app.exec()
-    save(ui.s)
+    save(ui.s, SETTINGS)
     guard.unlock()
     return code
 

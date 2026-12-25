@@ -80,6 +80,9 @@ jobs:
           $before = Start-Process $exe -PassThru
           Start-Sleep 5
           Check (-not $before.HasExited) "stays open"
+          Start-Process $exe -Wait
+          Start-Sleep 2
+          Check (-not $before.HasExited -and -not (Test-Path "$env:APPDATA\FloatingLyrics\show")) "a second start reaches the running copy"
           Start-Process $setup "/SILENT /SUPPRESSMSGBOXES /NORESTART"
           $end = (Get-Date).AddSeconds(120)
           do { Start-Sleep 2; $now = Get-Process FloatingLyrics -ErrorAction SilentlyContinue | Where-Object Id -ne $before.Id }
