@@ -156,7 +156,7 @@ def test_settings_change_what_is_drawn(ui):
     for name, value in (("size", 50), ("bold", False), ("align", "left"), ("color", "#ff0000"),
                         ("outline_color", "#00ff00"), ("outline", 0), ("next_size", 90),
                         ("next_color", "#0000ff"), ("next", False), ("bg_color", "#ffff00"),
-                        ("transparency", 60), ("corners", 30), ("width", 60)):
+                        ("transparency", 60), ("corners", 30), ("width", 50)):
         ui.change(name, value)
         image = ui.overlay.grab().toImage()
         assert image != seen[-1], name
