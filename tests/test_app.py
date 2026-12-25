@@ -3,13 +3,16 @@ import io
 
 import pytest
 from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 import floating_lyrics
+import settings_window
 import updater
 from controls import LINGER, ControlBar
 from core import Track, line_at, parse_lrc
+from settings import DEFAULTS, load
 from spotify import SpotifyWatcher
 
 ALL = {"previous", "play", "pause", "stop", "next"}
@@ -125,6 +128,111 @@ def test_app_wiring(ui):
     ui.bar.buttons["play"].click()
     assert ui.watcher._commands.get_nowait() == "pause"
     ui.tick()
+
+
+# ----- settings -----
+
+def test_settings_window_changes_everything(ui):
+    ui.open_settings()
+    c = ui.window.controls
+    c["font"].currentFontChanged.emit(QFont("Some Font"))
+    for name in ("size", "outline", "next_size", "transparency", "corners", "width"):
+        c[name].setValue(c[name].maximum())
+        assert ui.s[name] == c[name].maximum()
+    for name in ("bold", "italic", "next", "buttons", "panel", "locked"):
+        before = ui.s[name]
+        c[name].click()
+        assert ui.s[name] != before
+    c["align"].setCurrentIndex(2)
+    ui.window.changed.emit("color", "#ff0000")
+    assert (ui.s["font"], ui.s["align"], ui.s["color"]) == ("Some Font", "right", "#ff0000")
+    assert c["color"].text() == "#ff0000" and ui.lock.isChecked()
+    assert set(c) == set(DEFAULTS) - {"pos", "offsets", "told"}  # nothing was forgotten
+
+
+def test_settings_change_what_is_drawn(ui):
+    ui.overlay.set_text("Lyrics", "Next")
+    seen = [ui.overlay.grab().toImage()]
+    for name, value in (("size", 50), ("bold", False), ("align", "left"), ("color", "#ff0000"),
+                        ("outline_color", "#00ff00"), ("outline", 0), ("next_size", 90),
+                        ("next_color", "#0000ff"), ("next", False), ("bg_color", "#ffff00"),
+                        ("transparency", 60), ("corners", 30), ("width", 50)):
+        ui.change(name, value)
+        image = ui.overlay.grab().toImage()
+        assert image != seen[-1], name
+        seen.append(image)
+    ui.reset_look()
+    assert ui.overlay.grab().toImage() == seen[0]
+
+
+def test_reset_keeps_timing_and_place(ui):
+    ui.s.update(pos=[5, 6], offsets={"a": 1.0}, color="#123456")
+    ui.overlay.apply()
+    ui.reset_look()
+    assert (ui.s["pos"], ui.s["offsets"], ui.s["color"]) == ([5, 6], {"a": 1.0}, "#ffffff")
+
+
+def test_cancelling_a_colour_puts_it_back(ui, monkeypatch):
+    def cancel(picker):
+        picker.setCurrentColor(QColor("#ff0000"))
+        assert ui.s["color"] == "#ff0000"  # shown while choosing
+        return 0
+    monkeypatch.setattr(settings_window.QColorDialog, "exec", cancel)
+    ui.open_settings()
+    ui.window.controls["color"].click()
+    assert ui.s["color"] == "#ffffff"
+
+
+def test_old_and_damaged_settings(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text('{"size": "Large", "transparency": 45, "offsets": {"a": 0.5}}')
+    s = load(path)
+    assert (s["size"], s["transparency"], s["offsets"]) == (40, 45, {"a": 0.5})
+    path.write_text('{"size": 900, "color": "red", "align": 3, "bold": "x", "pos": [1], "zz": 1}')
+    assert load(path) == {**DEFAULTS, "size": 90}
+    path.write_text("[]")
+    assert load(path) == DEFAULTS
+
+
+# ----- closing to the tray -----
+
+def test_close_and_open_again(ui, monkeypatch):
+    told = []
+    monkeypatch.setattr(ui.tray, "showMessage", lambda *a: told.append(a))
+    ui.bar.window_buttons["close"].click()
+    assert not ui.overlay.isVisible() and len(told) == 1
+    ui.change("size", 40)
+    ui.recentre()
+    ui.tick()
+    assert not ui.overlay.isVisible()  # nothing brings it back by accident
+    ui.tray.activated.emit(QSystemTrayIcon.Trigger)
+    assert ui.overlay.isVisible() and not ui.s["locked"]
+    ui.tray.activated.emit(QSystemTrayIcon.Trigger)
+    assert ui.s["locked"]
+    ui.toggle.trigger()
+    assert not ui.overlay.isVisible() and len(told) == 1  # said only once
+    ui.toggle.trigger()
+    assert ui.overlay.isVisible()
+
+
+def test_starting_again_opens_the_window(ui):
+    ui.set_open(False)
+    ui.answer_second_start()
+    assert not ui.overlay.isVisible()
+    (floating_lyrics.DATA / floating_lyrics.SHOW).touch()
+    ui.answer_second_start()
+    assert ui.overlay.isVisible() and not (floating_lyrics.DATA / floating_lyrics.SHOW).exists()
+
+
+def test_only_update_notifications_install(ui, monkeypatch):
+    ran = []
+    monkeypatch.setattr(ui, "install_update", lambda: ran.append(1))
+    ui.close_lyrics()
+    ui.tray.messageClicked.emit()
+    assert not ran and ui.overlay.isVisible()
+    ui.on_checked({"version": "9.0.0", "url": "", "sha256": ""}, "")
+    ui.tray.messageClicked.emit()
+    assert ran
 
 
 # ----- timing -----

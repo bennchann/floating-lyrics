@@ -1,4 +1,4 @@
-"""Playback and timing buttons that appear under the lyrics when the mouse is over them."""
+"""Playback, timing and window buttons that appear under the lyrics when the mouse is over them."""
 import time
 
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, Signal
@@ -8,7 +8,8 @@ from PySide6.QtWidgets import QAbstractButton, QApplication, QHBoxLayout, QWidge
 LABELS = {"previous": "Previous", "play": "Play", "pause": "Pause",
           "stop": "Stop (back to the start)", "next": "Next",
           "later": "Lyrics are early: show them later (hold to keep going)",
-          "sooner": "Lyrics are late: show them sooner (hold to keep going)"}
+          "sooner": "Lyrics are late: show them sooner (hold to keep going)",
+          "settings": "Settings", "close": "Close (stays in the tray)"}
 STEP = 0.1  # seconds per press of a timing button
 LINGER = 0.6  # seconds the buttons stay after the mouse leaves
 
@@ -40,7 +41,15 @@ class Button(QAbstractButton):
         p.translate(self.width() / 2, self.height() / 2)
         if self.shape == "previous":
             p.scale(-1, 1)  # the mirror image of "next"
-        if self.shape == "play":
+        if self.shape == "settings":  # two sliders
+            for y, knob in ((-4, 3), (4, -3)):
+                p.drawRect(QRectF(-8, y - 1, 16, 2))
+                p.drawEllipse(QPointF(knob, y), 3.5, 3.5)
+        elif self.shape == "close":
+            for angle in (45, 90):
+                p.rotate(angle)
+                p.drawRect(QRectF(-8, -1.1, 16, 2.2))
+        elif self.shape == "play":
             p.drawPolygon(QPolygonF([QPointF(-5, -8), QPointF(8, 0), QPointF(-5, 8)]))
         elif self.shape == "pause":
             p.drawRect(QRectF(-6, -7.5, 4, 15))
@@ -91,6 +100,8 @@ class TimingValue(QAbstractButton):
 class ControlBar(QWidget):
     """A window of its own, so it can be clicked while the lyrics let clicks through."""
     command = Signal(str)
+    settings = Signal()
+    closed = Signal()
     shift = Signal(object)  # seconds to move the lyrics by, or None to reset
 
     def __init__(self):
@@ -120,6 +131,13 @@ class ControlBar(QWidget):
         self.value.clicked.connect(lambda: self.shift.emit(None))
         for widget in (self.timing["later"], self.value, self.timing["sooner"]):
             row.addWidget(widget)
+        row.addSpacing(17)
+        self.window_buttons = {}
+        for name, signal in (("settings", self.settings), ("close", self.closed)):
+            b = self.window_buttons[name] = Button(name, self)
+            b.clicked.connect(lambda _=False, signal=signal: signal.emit())
+            row.addWidget(b)
+        self.set_state(False, set())
         self.set_timing(0, False)
         self.adjustSize()
         self._seen = 0.0
@@ -131,8 +149,10 @@ class ControlBar(QWidget):
         p.setBrush(QColor(16, 17, 18, 235))
         p.drawRoundedRect(self.rect(), 6, 6)
         p.setBrush(QColor(255, 255, 255, 50))
-        middle = (self.buttons["next"].geometry().right() + self.timing["later"].x()) / 2
-        p.drawRect(QRectF(middle, 11, 1, self.height() - 22))
+        for left, right in ((self.buttons["next"], self.timing["later"]),
+                            (self.timing["sooner"], self.window_buttons["settings"])):
+            middle = (left.geometry().right() + right.x()) / 2
+            p.drawRect(QRectF(middle, 11, 1, self.height() - 22))
 
     def set_timing(self, seconds, usable):
         """usable: whether this song has synced lyrics to move."""
